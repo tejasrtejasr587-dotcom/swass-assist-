@@ -1,0 +1,1 @@
+"""Domain models for ShwaasAssist measurement results and quality assessment."""

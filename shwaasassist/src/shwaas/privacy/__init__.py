@@ -1,0 +1,1 @@
+"""Consent management, temporary file handling, and data retention controls."""

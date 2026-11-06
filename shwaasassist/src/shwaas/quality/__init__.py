@@ -1,0 +1,1 @@
+"""Signal-quality assessment and quality gate state machine."""

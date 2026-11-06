@@ -1,0 +1,31 @@
+[project]
+name = "shwaasassist"
+version = "0.1.0"
+description = "Research-grade paediatric respiratory-rate assessment prototype (offline-first, not a medical device)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24.0",
+    "opencv-python>=4.8.0",
+    "scipy>=1.10.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4.0",
+    "ruff>=0.1.0",
+    "matplotlib>=3.7.0",
+    "streamlit>=1.28.0",
+]
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "unit: unit tests",
+    "integration: integration tests",
+    "regression: regression tests",
+]

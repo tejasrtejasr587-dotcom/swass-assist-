@@ -1,0 +1,75 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+venv/
+env/
+ENV/
+.venv/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+
+# Ruff
+.ruff_cache/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Data and media (do not commit videos or patient data)
+*.mp4
+*.avi
+*.mov
+*.mkv
+data/
+videos/
+recordings/
+
+# Sensitive
+*.pem
+*.key
+.env
+secrets/
+
+# Android
+.android/
+local.properties
+.gradle/
+build/
+captures/
+*.apk
+*.aab
+
+# Logs
+*.log

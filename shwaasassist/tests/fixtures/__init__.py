@@ -1,0 +1,1 @@
+"""Test fixtures (non-identifying, synthetic data only)."""
