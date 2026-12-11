@@ -4,68 +4,121 @@ Estimates global image movement using features outside the respiratory ROI
 where reliable background features are available.
 
 Accounts for:
-- Translation.
+- Frame-to-frame translation (dx, dy).
 - Moderate rotation.
-- Changes in viewing angle.
+- Automatic corner re-detection on track loss.
 - Unreliable background tracking.
-
-If motion compensation is inadequate, reports poor signal quality.
 """
 
 from __future__ import annotations
 
-import numpy as np
 import cv2
+import numpy as np
 
-from shwaas.domain.types import ROI, QualityAssessment
-from shwaas.domain.types import LOW_LIGHT, ROI_OCCLUDED, EXCESSIVE_CAMERA_MOTION, SUBJECT_MOVEMENT
+from shwaas.domain.types import (
+    EXCESSIVE_CAMERA_MOTION,
+    INSUFFICIENT_DURATION,
+    LOW_LIGHT,
+    ROI,
+    ROI_OCCLUDED,
+    SUBJECT_MOVEMENT,
+    QualityAssessment,
+)
 
 
-def estimate_global_motion(
-    frames,
-    timestamps,
-    roi: ROI,
-) -> dict:
-    """Estimate global camera motion using sparse feature tracking.
+def _to_gray_uint8(frame: np.ndarray) -> np.ndarray:
+    """Convert a BGR or grayscale frame of any numeric dtype to 2D uint8."""
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+    if gray.dtype == np.uint8:
+        return gray
+    max_val = float(np.max(gray)) if gray.size > 0 else 0.0
+    if max_val <= 1.0:
+        return (np.clip(gray, 0.0, 1.0) * 255.0).astype(np.uint8)
+    return np.clip(gray, 0.0, 255.0).astype(np.uint8)
 
-    Args:
-        frames: List of grayscale video frames.
-        timestamps: Timestamp for each frame in seconds.
-        roi: Region of interest (chest or abdomen).
 
-    Returns:
-        Dictionary with per-frame motion estimates and quality assessment.
-    """
-    if len(frames) < 3:
-        return {
-            "per_frame_translation_px": [],
-            "per_frame_rotation_deg": [],
-            "quality": QualityAssessment(acceptable=False, score=0.0),
-            "failure_reason": "INSUFFICIENT_DURATION",
-        }
+def _build_background_mask(height: int, width: int, roi: ROI) -> np.ndarray:
+    """Build a uint8 mask (255 outside dilated ROI, 0 inside)."""
+    roi_mask = np.zeros((height, width), dtype=np.uint8)
+    y1 = max(0, min(roi.y, height))
+    y2 = max(0, min(roi.y + roi.height, height))
+    x1 = max(0, min(roi.x, width))
+    x2 = max(0, min(roi.x + roi.width, width))
+    roi_mask[y1:y2, x1:x2] = 255
 
-    first_gray = cv2.cvtColor(frames[0], cv2.COLOR_BGR2GRAY) if frames[0].ndim == 3 else frames[0]
-    h, w = first_gray.shape
+    margin = max(3, min(height, width) // 32)
+    if margin % 2 == 0:
+        margin += 1
+    kernel = np.ones((margin, margin), dtype=np.uint8)
+    dilated_roi = cv2.dilate(roi_mask, kernel, iterations=1)
+    bg_mask = cv2.bitwise_not(dilated_roi)
 
-    roi_y1, y2 = roi.y, roi.y + roi.height
-    x1, x2 = roi.x, roi.x + roi.width
+    if int(np.count_nonzero(bg_mask)) < 50:
+        bg_mask = cv2.bitwise_not(roi_mask)
+    return bg_mask
 
-    mask = np.ones((h, w), dtype=np.uint8)
-    mask[roi_y1:y2, x1:x2] = 0
-    mask = cv2.dilate(mask, np.ones((15, 15), dtype=np.uint8), iterations=2)
 
-    outer_region = first_gray * mask
-    prev_pts = cv2.goodFeaturesToTrack(
-        outer_region,
+def _detect_background_corners(gray: np.ndarray, bg_mask: np.ndarray) -> np.ndarray | None:
+    """Detect Shi-Tomasi corners strictly inside the background mask."""
+    return cv2.goodFeaturesToTrack(
+        gray,
         maxCorners=100,
         qualityLevel=0.01,
         minDistance=5,
         blockSize=5,
+        mask=bg_mask,
     )
 
+
+def estimate_global_motion(
+    frames: list[np.ndarray],
+    timestamps: list[float],
+    roi: ROI,
+    lk_params: dict | None = None,
+) -> dict:
+    """Estimate global camera motion using sparse feature tracking outside the ROI.
+
+    Args:
+        frames: List of grayscale or BGR video frames.
+        timestamps: Timestamp for each frame in seconds.
+        roi: Region of interest (chest or abdomen).
+        lk_params: Optional Lucas-Kanade parameters.
+
+    Returns:
+        Dictionary with per-frame translation (magnitude and signed dx/dy),
+        rotation estimates, and quality assessment.
+    """
+    if lk_params is None:
+        lk_params = dict(
+            winSize=(15, 15),
+            maxLevel=2,
+            criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 10, 0.03),
+        )
+
+    if len(frames) < 3:
+        return {
+            "per_frame_translation_px": [],
+            "per_frame_dx_px": [],
+            "per_frame_dy_px": [],
+            "per_frame_rotation_deg": [],
+            "quality": QualityAssessment(
+                acceptable=False,
+                score=0.0,
+                reason_codes=frozenset({INSUFFICIENT_DURATION}),
+            ),
+            "failure_reason": INSUFFICIENT_DURATION,
+        }
+
+    gray_frames = [_to_gray_uint8(f) for f in frames]
+    h, w = gray_frames[0].shape
+    bg_mask = _build_background_mask(h, w, roi)
+
+    prev_pts = _detect_background_corners(gray_frames[0], bg_mask)
     if prev_pts is None or len(prev_pts) < 5:
         return {
             "per_frame_translation_px": [],
+            "per_frame_dx_px": [],
+            "per_frame_dy_px": [],
             "per_frame_rotation_deg": [],
             "quality": QualityAssessment(
                 acceptable=False,
@@ -74,82 +127,107 @@ def estimate_global_motion(
             ),
         }
 
-    gray_prev = None
-    translations_px = []
-    rotations_deg = []
+    initial_count = len(prev_pts)
+    gray_prev = gray_frames[0]
+    translations_px: list[float] = []
+    dx_list: list[float] = []
+    dy_list: list[float] = []
+    rotations_deg: list[float] = []
 
-    for frame_idx in range(1, len(frames)):
-        frame = frames[frame_idx]
-        if frame.ndim == 3:
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        else:
-            gray = frame
+    for frame_idx in range(1, len(gray_frames)):
+        gray = gray_frames[frame_idx]
+        kp1, st, _ = cv2.calcOpticalFlowPyrLK(gray_prev, gray, prev_pts, None, **lk_params)
 
-        prev_gray_for_lk = first_gray if frame_idx == 1 else gray_prev
-        kp1, st, err = cv2.calcOpticalFlowPyrLK(prev_gray_for_lk, gray, prev_pts, None)
+        valid_mask = np.zeros(len(prev_pts), dtype=bool)
+        if st is not None and kp1 is not None:
+            pts_new = kp1.reshape(-1, 2)
+            in_bounds = (
+                np.isfinite(pts_new[:, 0])
+                & np.isfinite(pts_new[:, 1])
+                & (pts_new[:, 0] >= 0.0)
+                & (pts_new[:, 0] < float(w))
+                & (pts_new[:, 1] >= 0.0)
+                & (pts_new[:, 1] < float(h))
+            )
+            valid_mask = (st.ravel() == 1) & in_bounds
 
-        if st is None or len(st) == 0 or kp1 is None:
-            translations_px.append(0.0)
-            rotations_deg.append(0.0)
-            gray_prev = gray.copy()
-            continue
-
-        good_new = prev_pts[st.ravel() == 1]
-        good_old = prev_pts[st.ravel() == 1]
-
-        if len(good_new) >= 3:
+        if int(np.count_nonzero(valid_mask)) >= 3:
+            good_old = prev_pts[valid_mask].reshape(-1, 2)
+            good_new = kp1[valid_mask].reshape(-1, 2)
             displacements = good_new - good_old
-            magnitudes = np.sqrt(np.sum(displacements ** 2, axis=1))
-            mean_mag = float(np.median(magnitudes))
-            dx, dy = displacements.T
-            angles = np.arctan2(dy, dx)
-            mean_angle = float(np.median(angles)) if len(angles) > 0 else 0.0
-            rotation_deg = mean_angle * 180.0 / np.pi
-        else:
-            mean_mag = 0.0
+
+            dx_bg = float(np.median(displacements[:, 0]))
+            dy_bg = float(np.median(displacements[:, 1]))
+            magnitudes = np.hypot(displacements[:, 0], displacements[:, 1])
+            med_mag = float(np.median(magnitudes))
+
             rotation_deg = 0.0
+            if len(good_old) >= 4:
+                affine_mat, _ = cv2.estimateAffinePartial2D(good_old, good_new)
+                if affine_mat is not None:
+                    rotation_deg = float(np.degrees(np.arctan2(affine_mat[1, 0], affine_mat[0, 0])))
 
-        translations_px.append(mean_mag)
+            prev_pts = good_new.reshape(-1, 1, 2)
+            if len(prev_pts) < max(5, int(0.5 * initial_count)):
+                refreshed = _detect_background_corners(gray, bg_mask)
+                if refreshed is not None and len(refreshed) >= 5:
+                    prev_pts = refreshed
+                    initial_count = len(prev_pts)
+        else:
+            dx_bg = 0.0
+            dy_bg = 0.0
+            med_mag = 0.0
+            rotation_deg = 0.0
+            refreshed = _detect_background_corners(gray, bg_mask)
+            if refreshed is not None and len(refreshed) >= 5:
+                prev_pts = refreshed
+                initial_count = len(prev_pts)
+
+        dx_list.append(dx_bg)
+        dy_list.append(dy_bg)
+        translations_px.append(med_mag)
         rotations_deg.append(rotation_deg)
+        gray_prev = gray
 
-        gray_prev = gray.copy()
-
-    if len(translations_px) > 0:
+    if translations_px:
         mean_translation = float(np.mean(translations_px))
         max_translation = float(np.max(translations_px))
-        mean_rotation = float(np.mean(rotations_deg))
+        mean_rotation = float(np.mean(np.abs(rotations_deg)))
     else:
         mean_translation = 0.0
         max_translation = 0.0
         mean_rotation = 0.0
 
-    EXCESSIVE_TRANSLATION_PX = 3.0
-    EXCESSIVE_ROTATION_DEG = 2.0
+    excessive_translation_px = 3.0
+    excessive_rotation_deg = 2.0
 
     acceptable = (
-        mean_translation <= EXCESSIVE_TRANSLATION_PX
-        and max_translation <= EXCESSIVE_TRANSLATION_PX * 2
-        and abs(mean_rotation) <= EXCESSIVE_ROTATION_DEG
+        mean_translation <= excessive_translation_px
+        and max_translation <= excessive_translation_px * 2.0
+        and mean_rotation <= excessive_rotation_deg
     )
 
     reason_codes = frozenset()
-    if mean_translation > EXCESSIVE_TRANSLATION_PX:
+    if (
+        mean_translation > excessive_translation_px
+        or max_translation > excessive_translation_px * 2.0
+    ):
         reason_codes |= frozenset({EXCESSIVE_CAMERA_MOTION})
-    if abs(mean_rotation) > EXCESSIVE_ROTATION_DEG:
+    if mean_rotation > excessive_rotation_deg:
         reason_codes |= frozenset({SUBJECT_MOVEMENT})
 
     score = float(
         np.clip(
-            1.0 - mean_translation / EXCESSIVE_TRANSLATION_PX
-            if mean_translation > 0
-            else 1.0,
-            0,
-            1,
+            1.0 - mean_translation / excessive_translation_px if mean_translation > 0 else 1.0,
+            0.0,
+            1.0,
         )
     )
 
     return {
         "per_frame_translation_px": translations_px,
+        "per_frame_dx_px": dx_list,
+        "per_frame_dy_px": dy_list,
         "per_frame_rotation_deg": rotations_deg,
         "mean_translation_px": mean_translation,
         "max_translation_px": max_translation,
