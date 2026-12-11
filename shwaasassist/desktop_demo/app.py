@@ -3,12 +3,12 @@
 An offline-first, quality-aware paediatric respiratory-rate assessment assistant
 intended for evaluation with frontline community healthcare workers.
 
-RESEARCH PROTOTYPE — NOT A CLINICALLY VALIDATED MEDICAL DEVICE.
-Does not diagnose pneumonia or recommend medication.
+Research prototype – not for clinical use.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -32,19 +32,12 @@ from shwaas.clinical.rules import (  # noqa: E402
     evaluate_clinical_assessment,
     get_fast_breathing_threshold,
 )
-from shwaas.domain.types import (  # noqa: E402
-    QualityAssessment,
-    MeasurementResult,
-    MeasurementStatus,
-)
-from shwaas.signals.processing import process_motion_signal  # noqa: E402
+from shwaas.domain.types import QualityAssessment  # noqa: E402
 from shwaas.simulation.synthetic_video import generate_synthetic_respiratory_video  # noqa: E402
-from shwaas.vision.camera_motion import estimate_global_motion  # noqa: E402
-from shwaas.vision.motion_extraction import extract_lk_motion  # noqa: E402
 from shwaas.vision.roi_selection import (  # noqa: E402
+    estimate_respiratory_rate,
     select_abdomen_roi,
     select_chest_roi,
-    validate_roi_visibility,
 )
 
 # Page Configuration
@@ -71,7 +64,7 @@ st.markdown(
         border-radius: 8px;
         padding: 12px 18px;
         color: #991b1b;
-        font-size: 0.92rem;
+        font-size: 0.95rem;
         font-weight: 600;
         margin-bottom: 1.5rem;
     }
@@ -101,30 +94,180 @@ st.markdown(
         border-left: 6px solid #d97706;
         color: #92400e;
     }
-    .metric-value {
-        font-size: 2.2rem;
-        font-weight: 800;
-    }
-    .metric-sub {
-        font-size: 0.88rem;
-        color: #4b5563;
-    }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-# Sidebar
+
+def _resize_frame(frame: np.ndarray, max_width: int = 480) -> np.ndarray:
+    """Downscale wide phone frames while preserving aspect ratio for fast CPU optical flow."""
+    h, w = frame.shape[:2]
+    if w <= max_width:
+        return frame
+    scale = max_width / float(w)
+    new_h = max(64, int(round(h * scale)))
+    return cv2.resize(frame, (max_width, new_h), interpolation=cv2.INTER_AREA)
+
+
+def _extract_video_frames_and_timestamps(
+    cap: cv2.VideoCapture,
+    max_duration_s: float = 60.0,
+    max_frames: int = 3600,
+) -> tuple[list[np.ndarray], list[float]]:
+    """Read grayscale frames and prefer real VFR presentation timestamps when valid."""
+    nominal_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    if nominal_fps <= 0:
+        nominal_fps = 30.0
+
+    frames: list[np.ndarray] = []
+    pos_sec: list[float] = []
+    cfr_sec: list[float] = []
+
+    f_idx = 0
+    while f_idx < max_frames:
+        success, frame = cap.read()
+        if not success or frame is None:
+            break
+        resized = _resize_frame(frame)
+        gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY) if resized.ndim == 3 else resized
+        frames.append(gray)
+
+        t_ms = cap.get(cv2.CAP_PROP_POS_MSEC)
+        pos_sec.append(float(t_ms) / 1000.0 if t_ms is not None else -1.0)
+        cfr_t = f_idx / float(nominal_fps)
+        cfr_sec.append(cfr_t)
+        f_idx += 1
+
+        if cfr_t >= max_duration_s:
+            break
+
+    if len(pos_sec) >= 2:
+        t0 = pos_sec[0]
+        shifted = [t - t0 for t in pos_sec]
+        is_monotonic = all(
+            np.isfinite(shifted[i]) and shifted[i] > shifted[i - 1]
+            for i in range(1, len(shifted))
+        )
+        if is_monotonic and shifted[-1] > 0.5:
+            return frames, shifted
+
+    return frames, cfr_sec
+
+
+def _render_analysis_results(
+    result: dict,
+    ground_truth_rr: float | None = None,
+) -> None:
+    """Display selected ROI, filtered waveform, FFT power spectrum with peak, and metrics."""
+    selected_roi_name = result.get("selected_roi_name") or "N/A"
+    candidate_snrs = result.get("candidate_snrs", {})
+    sig_eval = result.get("signal_eval", {})
+    quality = result.get("quality")
+    rate_bpm = result.get("rate_bpm")
+    fft_rate = sig_eval.get("fft_rate_bpm")
+    peak_rate = sig_eval.get("peak_rate_bpm")
+
+    roi_summary = f"**Selected ROI:** `{selected_roi_name.capitalize()}`"
+    if len(candidate_snrs) > 1:
+        snr_parts = [f"{name.capitalize()}: `{val:.2f}`" for name, val in candidate_snrs.items()]
+        roi_summary += f" &nbsp;|&nbsp; **Candidate SNR_proxy:** {' / '.join(snr_parts)}"
+    else:
+        roi_summary += f" &nbsp;|&nbsp; **In-band SNR_proxy:** `{result.get('snr_proxy', 0.0):.2f}`"
+    st.info(roi_summary)
+
+    plot_col1, plot_col2 = st.columns(2)
+
+    with plot_col1:
+        st.markdown("**1. Filtered Respiratory Waveform**")
+        fig, ax = plt.subplots(figsize=(6, 3))
+        sig_ts = sig_eval.get("signal_timestamps", np.array([]))
+        cond_sig = sig_eval.get("conditioned_signal", np.array([]))
+        if len(sig_ts) == len(cond_sig) and len(cond_sig) > 0:
+            ax.plot(sig_ts, cond_sig, label="Filtered Waveform", color="#1e40af", linewidth=1.4)
+            peak_times = sig_eval.get("peak_times", [])
+            if peak_times:
+                peak_vals = np.interp(peak_times, sig_ts, cond_sig)
+                ax.scatter(
+                    peak_times,
+                    peak_vals,
+                    color="#dc2626",
+                    s=28,
+                    zorder=3,
+                    label="Breath Peaks",
+                )
+        ax.set_xlabel("Time (seconds)")
+        ax.set_ylabel("Displacement (px)")
+        ax.grid(True, linestyle="--", alpha=0.5)
+        ax.legend(loc="upper right")
+        st.pyplot(fig)
+        plt.close(fig)
+
+    with plot_col2:
+        st.markdown("**2. FFT Power Spectrum & Peak**")
+        fig2, ax2 = plt.subplots(figsize=(6, 3))
+        freqs = sig_eval.get("freqs", np.array([]))
+        spectrum = sig_eval.get("spectrum", np.array([]))
+        if len(freqs) > 0 and len(spectrum) == len(freqs):
+            ax2.plot(freqs * 60.0, spectrum, color="#047857", label="Power Spectrum")
+            if fft_rate is not None:
+                ax2.axvline(
+                    x=fft_rate,
+                    color="#1e40af",
+                    linestyle="--",
+                    linewidth=1.6,
+                    label=f"FFT Peak ({fft_rate:.1f} bpm)",
+                )
+            if ground_truth_rr is not None:
+                ax2.axvline(
+                    x=ground_truth_rr,
+                    color="#ef4444",
+                    linestyle=":",
+                    linewidth=1.6,
+                    label=f"Ground Truth ({ground_truth_rr:.0f} bpm)",
+                )
+            ax2.set_xlabel("Respiratory Rate (breaths/min)")
+            ax2.set_ylabel("Power")
+            ax2.grid(True, linestyle="--", alpha=0.5)
+            ax2.legend(loc="upper right")
+        st.pyplot(fig2)
+        plt.close(fig2)
+
+    mcol1, mcol2, mcol3, mcol4, mcol5 = st.columns(5)
+    with mcol1:
+        val = f"{rate_bpm:.1f} bpm" if rate_bpm is not None else "Abstained"
+        if ground_truth_rr is not None and rate_bpm is not None:
+            st.metric(
+                "Estimated Rate",
+                val,
+                delta=f"{rate_bpm - ground_truth_rr:+.1f} bpm",
+                delta_color="inverse",
+            )
+        else:
+            st.metric("Estimated Rate", val)
+    with mcol2:
+        st.metric("FFT Peak", f"{fft_rate:.1f} bpm" if fft_rate is not None else "N/A")
+    with mcol3:
+        st.metric("Peak Interval Rate", f"{peak_rate:.1f} bpm" if peak_rate is not None else "N/A")
+    with mcol4:
+        q_score = quality.score if quality else 0.0
+        st.metric("Quality Score", f"{q_score * 100:.0f}%")
+    with mcol5:
+        status_text = "ACCEPTABLE" if (quality and quality.acceptable) else "REFUSED"
+        st.metric("Quality Gate", status_text)
+
+    if quality and quality.reason_codes:
+        st.warning(f"Quality flags active: `{', '.join(sorted(quality.reason_codes))}`")
+    st.caption("⚠️ Research prototype – not for clinical use.")
+
+
+# Sidebar (100% offline-first, no external assets)
 with st.sidebar:
-    st.image(
-        "https://api.iconify.design/lucide:lungs.svg?color=%231e3a8a",
-        width=50,
-    )
-    st.title("ShwaasAssist 2.0")
+    st.title("🫁 ShwaasAssist 2.0")
     st.caption("Paediatric Respiratory Assessment Prototype")
     st.markdown(f"**Protocol Version:** `{PROTOCOL_VERSION}`")
     st.markdown("**Target Age:** 2–59 completed months")
-    st.markdown("**Engine:** Sparse Lucas-Kanade Optical Flow + Quality Gate")
+    st.markdown("**Engine:** Signed Lucas-Kanade Optical Flow + VFR PCHIP + Dual-ROI SNR Gate")
     st.divider()
 
     st.subheader("Frontline Workflow Guide")
@@ -142,35 +285,46 @@ with st.sidebar:
         "No video or biometric data is uploaded to any cloud service."
     )
 
-# Top Disclaimer Banner (Strict Research Prototype Constraint)
+# Top Disclaimer Banner
 st.markdown(
     """
     <div class="disclaimer-banner">
-        ⚠️ <strong>RESEARCH PROTOTYPE — NOT A CLINICALLY VALIDATED MEDICAL DEVICE</strong><br>
-        This software is an engineering research prototype intended for evaluation with community healthcare workers.
-        It does <strong>NOT</strong> diagnose pneumonia, does <strong>NOT</strong> prescribe treatment, and does <strong>NOT</strong>
-        replace professional clinical judgment.
+        ⚠️ <strong>Research prototype – not for clinical use</strong><br>
+        ShwaasAssist 2.0 is NOT a clinically validated medical device. It does
+        <strong>NOT</strong> diagnose pneumonia, does <strong>NOT</strong> prescribe treatment,
+        and does <strong>NOT</strong> replace clinical judgment.
     </div>
     """,
     unsafe_allow_html=True,
 )
 
-st.markdown('<div class="main-header">Paediatric Respiratory Rate Assessment</div>', unsafe_allow_html=True)
+st.markdown(
+    '<div class="main-header">Paediatric Respiratory Rate Assessment</div>',
+    unsafe_allow_html=True,
+)
 st.write("Quality-aware, offline-first assistive assessment according to IMNCI guidelines.")
 
 # Session State Initialization
-if "manual_taps" not in st.session_state:
-    st.session_state.manual_taps = []
-if "manual_active" not in st.session_state:
-    st.session_state.manual_active = False
-if "manual_start_time" not in st.session_state:
-    st.session_state.manual_start_time = 0.0
+for key, default in (
+    ("manual_taps", []),
+    ("manual_active", False),
+    ("manual_start_time", 0.0),
+    ("last_rate", None),
+    ("last_quality", None),
+    ("last_method", "None"),
+    ("last_roi_name", None),
+):
+    if key not in st.session_state:
+        st.session_state[key] = default
 
 # -------------------------------------------------------------
 # STEP 1: Emergency Danger Signs Checklist (Triage First)
 # -------------------------------------------------------------
 st.subheader("Step 1: Emergency Danger Signs Check (IMNCI Triage)")
-st.info("Check for any worker-reported emergency danger signs BEFORE proceeding with camera measurement.")
+st.info(
+    "Check for any worker-reported emergency danger signs BEFORE proceeding with "
+    "camera measurement."
+)
 
 danger_cols = st.columns(2)
 selected_danger_signs = []
@@ -189,7 +343,8 @@ if selected_danger_signs:
         <div class="triage-card card-emergency">
             <h3>🚨 EMERGENCY DANGER SIGN DETECTED</h3>
             <p><strong>Signs reported:</strong> {', '.join(selected_danger_signs)}</p>
-            <p><strong>Action:</strong> <strong>Immediate emergency referral to hospital required.</strong>
+            <p><strong>Action:</strong>
+            <strong>Immediate emergency referral to hospital required.</strong>
             Do NOT delay transport to conduct respiratory rate assessment or camera capture.</p>
         </div>
         """,
@@ -216,7 +371,9 @@ with col_age:
     )
     threshold = get_fast_breathing_threshold(age_months)
     if threshold:
-        st.caption(f"Fast-breathing threshold for {age_months} months: **>= {threshold} breaths/min**")
+        st.caption(
+            f"Fast-breathing threshold for {age_months} months: **>= {threshold} breaths/min**"
+        )
     elif age_months < 2:
         st.warning("⚠️ Child is < 2 months. Directed to Neonatal Clinical Pathway.")
     else:
@@ -247,34 +404,41 @@ st.divider()
 st.subheader("Step 3: Respiratory Rate Assessment Method")
 
 assessment_tabs = st.tabs([
-    "🔬 Synthetic Video Simulation (Live Testing)",
+    "🔬 Synthetic Video Simulation",
     "📁 Upload Video File",
     "⏱️ 60-Second Manual Breath Counter",
 ])
 
-# Variable to hold measurement result across modes
-measurement_result: MeasurementResult | None = None
-effective_rate: float | None = None
-effective_quality: QualityAssessment | None = None
-method_used = "None"
+ROI_MODE_MAP = {
+    "Auto (Higher SNR)": "auto",
+    "Chest": "chest",
+    "Abdomen": "abdomen",
+}
 
 # -------------------------------------------------------------
 # TAB 1: Synthetic Simulator
 # -------------------------------------------------------------
 with assessment_tabs[0]:
     st.markdown(
-        "Generate controlled synthetic respiratory video to verify the mathematical "
-        "optical-flow engine and quality-gate thresholds directly on localhost."
+        "Generate controlled synthetic respiratory video to verify the signed "
+        "optical-flow engine, dual-ROI selector, and quality gate locally."
     )
     sim_col1, sim_col2 = st.columns([1, 1])
 
     with sim_col1:
         target_rr = st.slider("Target Breathing Rate (breaths/min)", 20, 80, 44, step=1)
-        sim_duration = st.slider("Video Duration (seconds)", 10, 60, 25, step=5)
+        sim_duration = st.slider("Video Duration (seconds)", 10, 60, 20, step=5)
         sim_fps = st.selectbox("Video Frame Rate (fps)", [15, 30], index=1)
-        motion_amp = st.slider("Chest Motion Amplitude (pixels)", 0.5, 10.0, 4.0, step=0.5)
+        motion_amp = st.slider("Chest Motion Amplitude (pixels)", 0.5, 10.0, 3.5, step=0.5)
 
     with sim_col2:
+        sim_roi_choice = st.radio(
+            "ROI Mode (Simulation)",
+            list(ROI_MODE_MAP.keys()),
+            index=0,
+            horizontal=True,
+            key="sim_roi_mode",
+        )
         add_camera_shake = st.checkbox("Simulate Handheld Camera Shake", value=False)
         random_seed = st.number_input("Reproducibility Seed", value=42, step=1)
         run_sim = st.button("🚀 Generate & Analyze Synthetic Video", type="primary")
@@ -290,235 +454,153 @@ with assessment_tabs[0]:
                 motion_amplitude_px=float(motion_amp),
                 seed=int(random_seed),
             )
-
             frames = [f for f in sim_data["video"]]
             timestamps = sim_data["timestamps"]
 
-            # If camera shake requested, add random displacement to background
             if add_camera_shake:
+                shake_rng = np.random.RandomState(int(random_seed) + 1)
                 for idx in range(1, len(frames)):
-                    dx = np.random.randint(-4, 5)
-                    dy = np.random.randint(-4, 5)
+                    dx = int(shake_rng.randint(-4, 5))
+                    dy = int(shake_rng.randint(-4, 5))
                     frames[idx] = np.roll(frames[idx], (dy, dx), axis=(0, 1))
 
-            # Step 1: Select ROI
-            h, w = frames[0].shape[:2]
-            roi = select_chest_roi(w, h, chest_fraction=0.45)
-
-            # Step 2: Validate ROI Visibility
-            roi_quality = validate_roi_visibility(frames[0], roi)
-
-            # Step 3: Camera Motion Check
-            camera_eval = estimate_global_motion(frames, timestamps, roi)
-
-            # Step 4: Extract LK Motion
-            motion_data = extract_lk_motion(frames, timestamps, roi)
-            raw_signal = motion_data["respiratory_signal"]
-
-            # Step 5: Process signal (filtering + FFT + peak counting)
-            sig_eval = process_motion_signal(raw_signal, timestamps)
-
-            # Combine quality assessments
-            reasons = set(roi_quality.reason_codes) | set(camera_eval["quality"].reason_codes) | set(sig_eval["quality"].reason_codes)
-            if not camera_eval["quality"].acceptable:
-                is_acceptable = False
-            else:
-                is_acceptable = sig_eval["quality"].acceptable and roi_quality.acceptable
-
-            final_quality = QualityAssessment(
-                acceptable=is_acceptable,
-                score=float(min(roi_quality.score, camera_eval["quality"].score, sig_eval["quality"].score)),
-                reason_codes=frozenset(reasons),
-                details={
-                    "camera_translation_px": camera_eval.get("mean_translation_px", 0.0),
-                    "fft_rate": sig_eval.get("fft_rate_bpm"),
-                    "peak_rate": sig_eval.get("peak_rate_bpm"),
-                },
+            result = estimate_respiratory_rate(
+                frames,
+                timestamps,
+                roi_mode=ROI_MODE_MAP[sim_roi_choice],
             )
+            st.session_state.last_rate = result["rate_bpm"]
+            st.session_state.last_quality = result["quality"]
+            st.session_state.last_method = (
+                f"Synthetic Optical Flow ({result['selected_roi_name']} ROI)"
+            )
+            st.session_state.last_roi_name = result["selected_roi_name"]
 
-            effective_rate = sig_eval["rate_bpm"]
-            effective_quality = final_quality
-            method_used = "Synthetic Optical Flow Simulation"
-
-            # Create MeasurementResult
-            if is_acceptable and effective_rate is not None:
-                measurement_result = MeasurementResult(
-                    status=MeasurementStatus.ESTIMATE_AVAILABLE,
-                    rate_bpm=effective_rate,
-                    effective_duration_seconds=float(sim_duration),
-                    cycle_count=sig_eval.get("cycle_count", 0),
-                    quality=final_quality,
-                    processing_method="lk_sparse_fft",
-                )
-            else:
-                measurement_result = MeasurementResult(
-                    status=MeasurementStatus.UNABLE_TO_MEASURE,
-                    rate_bpm=None,
-                    effective_duration_seconds=float(sim_duration),
-                    quality=final_quality,
-                    failure_reasons=final_quality.reason_codes,
-                    processing_method="lk_sparse_fft",
-                )
-
-            # Display visual plots
             st.success("Simulation & optical-flow extraction complete!")
-            plot_col1, plot_col2 = st.columns(2)
-
-            with plot_col1:
-                st.markdown("**1. Extracted Respiratory Waveform**")
-                fig, ax = plt.subplots(figsize=(6, 3))
-                ax.plot(timestamps[2:], sig_eval["conditioned_signal"], label="Conditioned Waveform", color="#1e40af")
-                ax.set_xlabel("Time (seconds)")
-                ax.set_ylabel("Displacement Magnitude (px)")
-                ax.grid(True, linestyle="--", alpha=0.5)
-                ax.legend(loc="upper right")
-                st.pyplot(fig)
-
-            with plot_col2:
-                st.markdown("**2. FFT Power Spectrum Density**")
-                fig2, ax2 = plt.subplots(figsize=(6, 3))
-                if len(sig_eval["freqs"]) > 0:
-                    ax2.plot(sig_eval["freqs"] * 60, sig_eval["spectrum"], color="#047857", label="Power Spectrum")
-                    ax2.axvline(x=target_rr, color="#ef4444", linestyle="--", label=f"Ground Truth ({target_rr} bpm)")
-                    if effective_rate:
-                        ax2.axvline(x=effective_rate, color="#1e40af", linestyle=":", label=f"Estimated ({effective_rate:.1f} bpm)")
-                    ax2.set_xlabel("Respiratory Rate (breaths/min)")
-                    ax2.set_ylabel("Power")
-                    ax2.grid(True, linestyle="--", alpha=0.5)
-                    ax2.legend(loc="upper right")
-                st.pyplot(fig2)
-
-            # Metrics
-            mcol1, mcol2, mcol3, mcol4 = st.columns(4)
-            with mcol1:
-                st.metric("Ground Truth Rate", f"{target_rr} bpm")
-            with mcol2:
-                val = f"{effective_rate:.1f} bpm" if effective_rate else "Abstained"
-                diff = f"{effective_rate - target_rr:+.1f} bpm" if effective_rate else "N/A"
-                st.metric("Estimated Rate", val, delta=diff, delta_color="inverse")
-            with mcol3:
-                st.metric("Quality Score", f"{final_quality.score * 100:.0f}%")
-            with mcol4:
-                status_text = "ACCEPTABLE" if final_quality.acceptable else "REFUSED"
-                st.metric("Quality Gate", status_text)
-
-            if final_quality.reason_codes:
-                st.warning(f"Quality flags active: `{', '.join(final_quality.reason_codes)}`")
+            _render_analysis_results(result, ground_truth_rr=float(target_rr))
 
 # -------------------------------------------------------------
 # TAB 2: Video File Upload
 # -------------------------------------------------------------
 with assessment_tabs[1]:
-    st.markdown("Upload a paediatric observation video (chest/abdomen visible) to run optical-flow rate estimation.")
-    uploaded_video = st.file_uploader("Select Video File (.mp4, .avi, .mov)", type=["mp4", "avi", "mov"])
+    st.markdown(
+        "Upload a 10–60 s paediatric observation video (chest/abdomen visible) "
+        "to run VFR-aware optical-flow rate estimation."
+    )
+    uploaded_video = st.file_uploader(
+        "Select Video File (.mp4, .avi, .mov)",
+        type=["mp4", "avi", "mov"],
+    )
 
-    if uploaded_video:
-        tfile = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
-        tfile.write(uploaded_video.read())
-        tfile.flush()
-        temp_video_path = tfile.name
+    if uploaded_video is not None:
+        suffix = Path(uploaded_video.name).suffix or ".mp4"
+        temp_video_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tfile:
+                tfile.write(uploaded_video.getbuffer())
+                temp_video_path = tfile.name
 
-        cap = cv2.VideoCapture(temp_video_path)
-        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        duration_s = frame_count / fps if fps > 0 else 0
+            cap = cv2.VideoCapture(temp_video_path)
+            try:
+                nominal_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+                frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                est_duration = frame_count / nominal_fps if nominal_fps > 0 else 0.0
+                st.caption(
+                    f"Video detected: {frame_count} frames, {nominal_fps:.1f} nominal fps, "
+                    f"~{est_duration:.1f}s duration."
+                )
 
-        st.caption(f"Video detected: {frame_count} frames, {fps:.1f} fps, {duration_s:.1f}s duration.")
+                ret, first_frame = cap.read()
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
 
-        # Read first frame for ROI preview
-        ret, first_frame = cap.read()
-        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                if ret and first_frame is not None:
+                    preview_base = _resize_frame(first_frame)
+                    h, w = preview_base.shape[:2]
+                    roi_choice = st.radio(
+                        "Region of Interest (ROI) Mode",
+                        list(ROI_MODE_MAP.keys()),
+                        index=0,
+                        horizontal=True,
+                        key="upload_roi_mode",
+                    )
 
-        if ret and first_frame is not None:
-            h, w = first_frame.shape[:2]
-            roi_choice = st.radio("Region of Interest (ROI) Placement", ["Chest ROI (Upper Mid)", "Abdomen ROI (Lower Mid)"], horizontal=True)
-            if "Chest" in roi_choice:
-                selected_roi = select_chest_roi(w, h)
-            else:
-                selected_roi = select_abdomen_roi(w, h)
+                    chest_roi = select_chest_roi(w, h)
+                    abdomen_roi = select_abdomen_roi(w, h)
+                    preview_img = preview_base.copy()
 
-            # Draw preview
-            preview_frame = first_frame.copy()
-            cv2.rectangle(
-                preview_frame,
-                (selected_roi.x, selected_roi.y),
-                (selected_roi.x + selected_roi.width, selected_roi.y + selected_roi.height),
-                (0, 255, 0),
-                3,
-            )
-            st.image(cv2.cvtColor(preview_frame, cv2.COLOR_BGR2RGB), caption="ROI Bounding Box Preview", width=420)
-
-            if st.button("▶️ Analyze Uploaded Video", type="primary"):
-                with st.spinner("Extracting frames and processing optical flow..."):
-                    all_frames = []
-                    timestamps = []
-                    f_idx = 0
-                    while True:
-                        success, frame = cap.read()
-                        if not success or frame is None:
-                            break
-                        all_frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
-                        timestamps.append(f_idx / fps)
-                        f_idx += 1
-                        if f_idx >= 900:  # Cap at 30 seconds for performance
-                            break
-                    cap.release()
-
-                    if len(all_frames) < 15:
-                        st.error("Video is too short (under 15 frames). Minimum 15-second observation recommended.")
-                    else:
-                        # Processing
-                        camera_eval = estimate_global_motion(all_frames, timestamps, selected_roi)
-                        motion_data = extract_lk_motion(all_frames, timestamps, selected_roi)
-                        sig_eval = process_motion_signal(motion_data["respiratory_signal"], timestamps)
-
-                        # Quality aggregation
-                        reasons = set(camera_eval["quality"].reason_codes) | set(sig_eval["quality"].reason_codes)
-                        is_acc = camera_eval["quality"].acceptable and sig_eval["quality"].acceptable
-                        final_quality = QualityAssessment(
-                            acceptable=is_acc,
-                            score=float(min(camera_eval["quality"].score, sig_eval["quality"].score)),
-                            reason_codes=frozenset(reasons),
+                    if ROI_MODE_MAP[roi_choice] in ("auto", "chest"):
+                        cv2.rectangle(
+                            preview_img,
+                            (chest_roi.x, chest_roi.y),
+                            (chest_roi.x + chest_roi.width, chest_roi.y + chest_roi.height),
+                            (0, 220, 0),
+                            2,
+                        )
+                        cv2.putText(
+                            preview_img,
+                            "Chest",
+                            (chest_roi.x + 4, max(16, chest_roi.y + 18)),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.55,
+                            (0, 220, 0),
+                            2,
+                        )
+                    if ROI_MODE_MAP[roi_choice] in ("auto", "abdomen"):
+                        cv2.rectangle(
+                            preview_img,
+                            (abdomen_roi.x, abdomen_roi.y),
+                            (abdomen_roi.x + abdomen_roi.width, abdomen_roi.y + abdomen_roi.height),
+                            (255, 165, 0),
+                            2,
+                        )
+                        cv2.putText(
+                            preview_img,
+                            "Abdomen",
+                            (abdomen_roi.x + 4, max(16, abdomen_roi.y + 18)),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.55,
+                            (255, 165, 0),
+                            2,
                         )
 
-                        effective_rate = sig_eval["rate_bpm"]
-                        effective_quality = final_quality
-                        method_used = "Uploaded Video Optical Flow"
+                    st.image(
+                        cv2.cvtColor(preview_img, cv2.COLOR_BGR2RGB),
+                        caption="ROI Bounding Box Preview",
+                        width=420,
+                    )
 
-                        if is_acc and effective_rate is not None:
-                            measurement_result = MeasurementResult(
-                                status=MeasurementStatus.ESTIMATE_AVAILABLE,
-                                rate_bpm=effective_rate,
-                                effective_duration_seconds=float(timestamps[-1] - timestamps[0]),
-                                cycle_count=sig_eval.get("cycle_count", 0),
-                                quality=final_quality,
-                                processing_method="lk_sparse_video",
+                    if st.button("▶️ Analyze Uploaded Video", type="primary"):
+                        with st.spinner(
+                            "Extracting frames, compensating camera motion, and running FFT..."
+                        ):
+                            all_frames, timestamps = _extract_video_frames_and_timestamps(cap)
+
+                        if len(all_frames) < 15 or (timestamps[-1] - timestamps[0]) < 5.0:
+                            st.error(
+                                "Video is too short. At least 10 seconds of steady observation "
+                                "is recommended."
                             )
                         else:
-                            measurement_result = MeasurementResult(
-                                status=MeasurementStatus.UNABLE_TO_MEASURE,
-                                rate_bpm=None,
-                                effective_duration_seconds=float(timestamps[-1] - timestamps[0]),
-                                quality=final_quality,
-                                failure_reasons=final_quality.reason_codes,
-                                processing_method="lk_sparse_video",
+                            result = estimate_respiratory_rate(
+                                all_frames,
+                                timestamps,
+                                roi_mode=ROI_MODE_MAP[roi_choice],
                             )
-
-                        # Waveform plot
-                        st.markdown("**Extracted Respiratory Waveform**")
-                        fig, ax = plt.subplots(figsize=(7, 2.8))
-                        ax.plot(timestamps[2:], sig_eval["conditioned_signal"], color="#1e40af")
-                        ax.set_xlabel("Time (seconds)")
-                        ax.set_ylabel("Motion")
-                        ax.grid(True, linestyle="--", alpha=0.5)
-                        st.pyplot(fig)
-
-        # Cleanup temporary video file (Privacy Rule NFR-01)
-        try:
-            if os.path.exists(temp_video_path):
-                os.remove(temp_video_path)
-        except Exception:
-            pass
+                            st.session_state.last_rate = result["rate_bpm"]
+                            st.session_state.last_quality = result["quality"]
+                            st.session_state.last_method = (
+                                f"Uploaded Video Optical Flow ({result['selected_roi_name']} ROI)"
+                            )
+                            st.session_state.last_roi_name = result["selected_roi_name"]
+                            _render_analysis_results(result)
+            finally:
+                cap.release()
+        finally:
+            if temp_video_path and os.path.exists(temp_video_path):
+                try:
+                    os.remove(temp_video_path)
+                except OSError:
+                    pass
 
 # -------------------------------------------------------------
 # TAB 3: Manual Fallback System (FR-07)
@@ -544,7 +626,8 @@ with assessment_tabs[2]:
             st.progress(min(1.0, elapsed / 60.0), text=f"Time Remaining: {remaining:.1f} seconds")
 
             if st.button("🫁 TAP ON INHALATION", type="primary", use_container_width=True):
-                st.session_state.manual_taps.append(time.time() - st.session_state.manual_start_time)
+                elapsed_tap = time.time() - st.session_state.manual_start_time
+                st.session_state.manual_taps.append(elapsed_tap)
                 st.rerun()
 
             if remaining <= 0 or st.button("⏹️ Finish Count Early", use_container_width=True):
@@ -554,24 +637,17 @@ with assessment_tabs[2]:
     with t_col2:
         count = len(st.session_state.manual_taps)
         st.metric("Total Breaths Counted", f"{count} breaths")
-        if count > 0 and len(st.session_state.manual_taps) >= 2:
+        if count >= 2:
             intervals = np.diff(st.session_state.manual_taps)
-            cadence = 60.0 / np.mean(intervals) if np.mean(intervals) > 0 else 0
+            cadence = 60.0 / float(np.mean(intervals)) if np.mean(intervals) > 0 else 0.0
             st.caption(f"Estimated Cadence: **{cadence:.1f} breaths/min**")
 
         if not st.session_state.manual_active and count > 0:
             if st.button("✅ Use Manual Count for Assessment Summary"):
-                effective_rate = float(count)
-                effective_quality = QualityAssessment(acceptable=True, score=1.0)
-                method_used = "60-Second Manual Breath Count (Frontline Worker)"
-                measurement_result = MeasurementResult(
-                    status=MeasurementStatus.ESTIMATE_AVAILABLE,
-                    rate_bpm=effective_rate,
-                    effective_duration_seconds=60.0,
-                    cycle_count=count,
-                    quality=effective_quality,
-                    processing_method="manual_tap_counter",
-                )
+                st.session_state.last_rate = float(count)
+                st.session_state.last_quality = QualityAssessment(acceptable=True, score=1.0)
+                st.session_state.last_method = "60-Second Manual Breath Count (Frontline Worker)"
+                st.session_state.last_roi_name = None
                 st.success(f"Recorded manual count: {count} breaths/min")
 
 st.divider()
@@ -581,10 +657,16 @@ st.divider()
 # -------------------------------------------------------------
 st.subheader("Step 4: Clinical Summary & Guidance")
 
+effective_rate = st.session_state.last_rate
+effective_quality = st.session_state.last_quality
+method_used = st.session_state.last_method
+
 if not consent_obtained:
-    st.warning("⚠️ Caregiver consent has not been confirmed in Step 2. Confirm consent to view final clinical assessment.")
+    st.warning(
+        "⚠️ Caregiver consent has not been confirmed in Step 2. "
+        "Confirm consent to view final clinical assessment."
+    )
 else:
-    # Evaluate clinical status
     assessment = evaluate_clinical_assessment(
         age_months=int(age_months),
         rate_bpm=effective_rate,
@@ -600,7 +682,9 @@ else:
     elif assessment["triage_level"] == "UNRELIABLE_MEASUREMENT":
         triage_class = "card-unreliable"
 
-    rate_display = f"{effective_rate:.0f} breaths/min" if effective_rate is not None else "UNABLE TO MEASURE"
+    rate_display = (
+        f"{effective_rate:.0f} breaths/min" if effective_rate is not None else "UNABLE TO MEASURE"
+    )
     thresh_display = f"{assessment['threshold']} bpm" if assessment["threshold"] else "N/A"
 
     st.markdown(
@@ -622,8 +706,8 @@ else:
         """,
         unsafe_allow_html=True,
     )
+    st.caption("⚠️ Research prototype – not for clinical use.")
 
-    # Export / Save Record (Anonymized, no PII)
     with st.expander("📄 Export Anonymized Assessment Record (JSON Audit Trail)"):
         audit_record = {
             "protocol_version": PROTOCOL_VERSION,
@@ -631,19 +715,20 @@ else:
             "child_age_months": int(age_months),
             "fast_breathing_threshold_bpm": assessment["threshold"],
             "measured_rate_bpm": effective_rate,
+            "selected_roi": st.session_state.last_roi_name,
             "chest_indrawing_observed": indrawing,
             "danger_signs_reported": selected_danger_signs,
             "triage_classification": assessment["triage_level"],
             "quality_status": effective_quality.acceptable if effective_quality else False,
             "quality_score": effective_quality.score if effective_quality else 0.0,
-            "quality_reasons": list(effective_quality.reason_codes) if effective_quality else [],
+            "quality_reasons": sorted(effective_quality.reason_codes) if effective_quality else [],
             "method": method_used,
             "consent_obtained": consent_obtained,
         }
         st.json(audit_record)
         st.download_button(
             label="💾 Download Audit Record (JSON)",
-            data=str(audit_record),
+            data=json.dumps(audit_record, indent=2),
             file_name=f"shwaasassist_assessment_{int(time.time())}.json",
             mime="application/json",
         )
